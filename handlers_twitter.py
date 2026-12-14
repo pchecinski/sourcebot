@@ -26,7 +26,14 @@ async def _get_json(session, url, **kwargs):
         print(f"request failed: {url=} {e!r}")
         return None
 
-async def _fetch_fxtwitter(session, tweet_id):
+async def _fetch_tweet(session, tweet_id):
+    '''
+    FxTwitter (3x) -> VxTwitter (3x) -> twitterapi.io (1x)
+    Always returns FxTwitter-shaped data, or None if every source failed.
+    '''
+
+    # 1. FxTwitter (native shape)
+    print(f"Trying FxTwitter: {tweet_id=}")
     for i in range(1, FETCH_ATTEMPTS + 1):
         data = await _get_json(session, f"https://api.fxtwitter.com/2/status/{tweet_id}")
 
@@ -37,90 +44,42 @@ async def _fetch_fxtwitter(session, tweet_id):
         if i < FETCH_ATTEMPTS:
             await asyncio.sleep(FETCH_DELAY)
 
-    return None
-
-def _normalize_vxtwitter(vx_data):
-    '''VxTwitter -> FxTwitter structure'''
-    media_extended = vx_data.get('media_extended') or []
-    return {
-        'code': 200,
-        'author': {
-            'id': vx_data.get('user_id'),
-            'name': vx_data['user_name'],
-            'screen_name': vx_data['user_screen_name'],
-            'avatar_url': vx_data['user_profile_image_url']
-        },
-        'status': {
-            'text': vx_data['text'],
-            'media': {
-                'videos': [
-                    {
-                        'type': 'video' if media['type'] == 'video' else 'gif',
-                        'url': media['url']
-                    }
-                    for media in media_extended
-                    if media['type'] in ('video', 'gif')
-                ],
-                'photos': [
-                    {'url': media['url']}
-                    for media in media_extended
-                    if media['type'] == 'image'
-                ]
-            }
-        }
-    }
-
-async def _fetch_vxtwitter(session, tweet_id):
+    # 2. VxTwitter
+    print(f"FxTwitter failed, falling back to VxTwitter: {tweet_id=}")
     for i in range(1, FETCH_ATTEMPTS + 1):
-        vx_data = await _get_json(session, f"https://api.vxtwitter.com/2/status/{tweet_id}")
+        data = await _get_json(session, f"https://api.vxtwitter.com/2/status/{tweet_id}")
 
-        if vx_data and vx_data.get('tweetID'):
-            return _normalize_vxtwitter(vx_data)
+        if data and data.get('tweetID'):
+            media = data.get('media_extended') or []
+            return {
+                'code': 200,
+                'author': {
+                    'id': data.get('user_id'),  # usually missing
+                    'name': data['user_name'],
+                    'screen_name': data['user_screen_name'],
+                    'avatar_url': data['user_profile_image_url']
+                },
+                'status': {
+                    'text': data['text'],
+                    'media': {
+                        'videos': [
+                            {'type': m['type'], 'url': m['url']}  # 'video' | 'gif'
+                            for m in media if m['type'] in ('video', 'gif')
+                        ],
+                        'photos': [
+                            {'url': m['url']}
+                            for m in media if m['type'] == 'image'
+                        ]
+                    }
+                }
+            }
 
         print(f"VxTwitter retry {tweet_id=}, {i}/{FETCH_ATTEMPTS}")
         if i < FETCH_ATTEMPTS:
             await asyncio.sleep(FETCH_DELAY)
 
-    return None
-
-def _normalize_twitterapi(tweet):
-    '''twitterapi.io -> FxTwitter structure'''
-    author = tweet['author']
-    videos, photos = [], []
-
-    for media in (tweet.get('extendedEntities') or {}).get('media', []):
-        if media.get('type') == 'photo':
-            photos.append({'url': media['media_url_https']})
-        elif media.get('type') in ('video', 'animated_gif'):
-            # NOTE: video_info shape follows the Twitter v1.1 format; not verified
-            # against a real video tweet from twitterapi.io.
-            variants = [
-                v for v in (media.get('video_info') or {}).get('variants', [])
-                if v.get('content_type') == 'video/mp4' and v.get('url')
-            ]
-            if not variants:
-                continue
-            best = max(variants, key=lambda v: v.get('bitrate') or 0)
-            videos.append({
-                'type': 'gif' if media['type'] == 'animated_gif' else 'video',
-                'url': best['url']
-            })
-
-    return {
-        'code': 200,
-        'author': {
-            'id': author.get('id'),
-            'name': author['name'],
-            'screen_name': author['userName'],
-            'avatar_url': author['profilePicture']
-        },
-        'status': {
-            'text': tweet['text'],
-            'media': {'videos': videos, 'photos': photos}
-        }
-    }
-
-async def _fetch_twitterapi(session, tweet_id):
+    # 3. twitterapi.io (single attempt)
+    print(f"VxTwitter failed, falling back to twitterapi.io: {tweet_id=}")
     data = await _get_json(
         session,
         f"https://api.twitterapi.io/twitter/tweets?tweet_ids={tweet_id}",
@@ -128,25 +87,47 @@ async def _fetch_twitterapi(session, tweet_id):
     )
 
     if data and data.get('status') == 'success' and data.get('tweets'):
-        return _normalize_twitterapi(data['tweets'][0])
+        tweet = data['tweets'][0]
+        author = tweet['author']
+        media = (tweet.get('extendedEntities') or {}).get('media', [])
+
+        videos = []
+        for m in media:
+            if m['type'] not in ('video', 'animated_gif'):
+                continue
+            mp4s = [
+                v for v in m.get('video_info', {}).get('variants', [])
+                if v.get('content_type') == 'video/mp4'
+            ]
+            if mp4s:
+                best = max(mp4s, key=lambda v: v.get('bitrate') or 0)
+                videos.append({
+                    'type': 'gif' if m['type'] == 'animated_gif' else 'video',
+                    'url': best['url']
+                })
+
+        return {
+            'code': 200,
+            'author': {
+                'id': author.get('id'),
+                'name': author['name'],
+                'screen_name': author['userName'],
+                'avatar_url': author['profilePicture']
+            },
+            'status': {
+                'text': tweet['text'],
+                'media': {
+                    'videos': videos,
+                    'photos': [
+                        {'url': m['media_url_https']}
+                        for m in media if m['type'] == 'photo'
+                    ]
+                }
+            }
+        }
 
     print(f"twitterapi.io failed: {tweet_id=}, {data=}")
     return None
-
-async def _fetch_tweet(session, tweet_id):
-    '''FxTwitter (3x) -> VxTwitter (3x) -> twitterapi.io (1x)'''
-    print(f"Trying FxTwitter: {tweet_id=}")
-    tweet_data = await _fetch_fxtwitter(session, tweet_id)
-    if tweet_data:
-        return tweet_data
-
-    print(f"FxTwitter failed, falling back to VxTwitter: {tweet_id=}")
-    tweet_data = await _fetch_vxtwitter(session, tweet_id)
-    if tweet_data:
-        return tweet_data
-
-    print(f"VxTwitter failed, falling back to twitterapi.io: {tweet_id=}")
-    return await _fetch_twitterapi(session, tweet_id)
 
 async def twitter(**kwargs):
     '''
@@ -170,7 +151,7 @@ async def twitter(**kwargs):
         if author.get('id'):
             conditions.append({'twitter_id': author['id']})
 
-        if MongoClient(config['mongo']['uri'])['sourcebot']['ai_profiles'].find_one({ '$or': conditions }):
+        if MongoClient(config['mongo']['uri'])['sourcebot']['ai_profiles'].find_one({'$or': conditions}):
             print(f"found: {author.get('id')=} {author['screen_name']=}")
             messgage: discord.Message = kwargs['message']
             await asyncio.sleep(2)
