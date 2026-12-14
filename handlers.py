@@ -17,7 +17,7 @@ import re
 import aiofiles
 import discord
 import xmltodict
-from aiohttp import ClientSession, BasicAuth, ContentTypeError
+from aiohttp import ClientSession, BasicAuth
 from bs4 import BeautifulSoup
 from pymongo import MongoClient
 from yt_dlp import YoutubeDL
@@ -222,94 +222,6 @@ async def mastodon(**kwargs):
         embed.set_image(url=attachment['url'])
         embeds.append(embed)
     return [ { 'embeds': embeds[i:i+10] } for i in range(0, len(embeds), 10) ]
-
-async def twitter(**kwargs):
-    '''
-    Hander for twitter.com
-    '''
-
-    # Tweet ID from URL
-    is_vx = bool(kwargs['match'].group(1))
-    tweet_path = kwargs['match'].group(2)
-    tweet_id = tweet_path.split('/')[-1]
-
-    async with ClientSession() as session:
-        for i in range(1,6):
-            async with session.get(f"https://api.fxtwitter.com/2/status/{tweet_id}") as response:
-                tweet_data = await response.json()
-                if tweet_data['code'] == 200:
-                    break
-                else:
-                    print(f'retrying {tweet_id=}, {tweet_data['code']=}, {i}/5')
-                    await asyncio.sleep(i * 2)
-
-        ai_col = MongoClient(config['mongo']['uri'])['sourcebot']['ai_profiles']
-        if ai_col.find_one({'twitter_id': tweet_data['author']['id']}):
-            messgage: discord.Message = kwargs['message']
-            await asyncio.sleep(2)
-            await messgage.edit(suppress=True)
-            await messgage.add_reaction('<:ai:1486104620471160964>')
-            return None, None
-
-        if 'status' not in tweet_data or 'media' not in tweet_data['status']:
-            print(f"skipping {tweet_id=}, {tweet_data=}")
-            return None, None
-
-        media = tweet_data['status']['media']
-        files = []
-
-        if 'videos' in media:
-            for index, video in enumerate(media['videos']):
-                if video['type'] == 'gif':
-                    with TemporaryDirectory() as tmpdir:
-                        async with aiofiles.open(f"{tmpdir}/{tweet_id}-{index}.mp4", "wb") as file, session.get(video['url']) as response:
-                            await file.write(await response.read())
-
-                        args = shlex.split(
-                            f"ffmpeg -loglevel fatal -hide_banner -y -i {tweet_id}-{index}.mp4 "
-                            "-vf 'scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse' -loop 0 "
-                            f"{tweet_id}-{index}.gif"
-                        )
-
-                        ffmpeg = await asyncio.create_subprocess_exec(*args, cwd=os.path.abspath(tmpdir))
-                        await ffmpeg.wait()
-
-                        shutil.move(f"{tmpdir}/{tweet_id}-{index}.gif", f"{config['media']['path']}/tweet-{tweet_id}-{index}.gif")
-                        files.append(f"{config['media']['path']}/tweet-{tweet_id}-{index}.gif")
-                        
-                else:
-                    path = f"{config['media']['path']}/tweet-{tweet_id}-{index}.mp4"
-                    if not os.path.exists(path):
-                        async with session.get(video['url']) as response, aiofiles.open(path, "wb") as file:
-                            await file.write(await response.read())    
-                    files.append(path)
-
-        if 'photos' in media:
-            for index, photo in enumerate(media['photos']):
-                path = f"{config['media']['path']}/tweet-{tweet_id}-{index}.png"
-                if not os.path.exists(path):
-                    async with session.get(photo['url']) as response, aiofiles.open(path, "wb") as file:
-                        await file.write(await response.read())    
-                files.append(path)
-
-        if files:
-            embed = None
-            if tweet_data['status']['text']:
-                embed = discord.Embed(
-                    description=tweet_data['status']['text'], 
-                    color=discord.Color(0x1DA0F2)
-                )
-                embed.set_author(
-                    name=f"{tweet_data['author']['name']} (@{tweet_data['author']['screen_name']})",
-                    icon_url=tweet_data['author']['avatar_url'],
-                    url=f"https://x.com/{tweet_data['author']['screen_name']}"
-                )
-                messgage: discord.Message = kwargs['message']
-                if not isinstance(messgage.channel, discord.DMChannel):
-                    await messgage.edit(suppress=True)
-            return files, embed
-
-        return None, None
 
 async def tiktok(**kwargs):
     '''

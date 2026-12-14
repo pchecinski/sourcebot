@@ -16,6 +16,7 @@ from pysaucenao import SauceNao
 
 # Local modules
 import handlers
+import handlers_twitter
 from config import config
 
 # Prepare bot with intents
@@ -41,7 +42,7 @@ parsers = [
 parsers_new = [
     { 'pattern': re.compile(r"(?<=https://e621.net/pools/)(\w+)"), 'function': handlers.e621_pools },
     { 'pattern': re.compile(r"(?<=https://inkbunny.net/s/)(\w+)(?:-p)?(\d+)?"), 'function': handlers.inkbunny },
-    { 'pattern': re.compile(r"(fx|vx|fixv|fixup|zz)?(?:twitter\.com|x\.com)\/(\w+\/status\/\w+)"), 'function': handlers.twitter },
+    { 'pattern': re.compile(r"(fx|vx|fixv|fixup|zz)?(?:twitter\.com|x\.com)\/(\w+\/status\/\w+)"), 'function': handlers_twitter.twitter },
 ]
 
 @bot.event
